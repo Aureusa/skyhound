@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+## 0.1.2 (2026-12-08)
+
 ### Fixed
 
 - Coverage checks work again for archives whose footprint comes from the CDS MOCServer

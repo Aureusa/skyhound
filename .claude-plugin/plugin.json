@@ -1,7 +1,7 @@
 {
   "name": "skyhound",
   "displayName": "skyhound",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Retrieve astronomical data from telescope archives (Euclid, Gaia, MAST/HST/JWST, Pan-STARRS, Legacy Surveys, VizieR, SIMBAD, any HiPS survey): cutouts, catalogues, PSFs and published data, with provenance and citations. MCP tools plus skills.",
   "author": {
     "name": "skyhound contributors",

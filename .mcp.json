@@ -4,7 +4,7 @@
       "command": "uvx",
       "args": [
         "--from",
-        "skyhound==0.1.1",
+        "skyhound==0.1.2",
         "skyhound-mcp"
       ]
     }

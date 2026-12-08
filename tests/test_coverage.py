@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 from astropy import units as u
 from astropy.coordinates import Latitude, Longitude, SkyCoord
-from mocpy import MOC
+from mocpy import MOC, SFMOC
 
 from skyhound.core.cache import Cache
 from skyhound.core.coverage import (
@@ -16,6 +17,7 @@ from skyhound.core.coverage import (
     MOCCoverage,
     PointedCoverage,
 )
+from skyhound.core.errors import ArchiveUnavailableError
 
 
 def sky(ra: float, dec: float) -> SkyCoord:
@@ -28,6 +30,21 @@ def disc_moc(tmp_path: Path) -> Path:
     moc = MOC.from_cone(Longitude(150 * u.deg), Latitude(2 * u.deg), radius=1 * u.deg, max_depth=12)
     path = tmp_path / "disc.fits"
     moc.save(path, format="fits")
+    return path
+
+
+@pytest.fixture
+def disc_sfmoc(tmp_path: Path) -> Path:
+    """A space-frequency MOC: discs around (150, +2) and (200, +2) in different bands."""
+    discs = [
+        MOC.from_cone(Longitude(ra * u.deg), Latitude(2 * u.deg), radius=1 * u.deg, max_depth=12)
+        for ra in (150, 200)
+    ]
+    sfmoc = SFMOC.from_spatial_coverages(
+        [1e9, 4e14] * u.Hz, [2e9, 6e14] * u.Hz, discs, max_order_frequency=20
+    )
+    path = tmp_path / "disc-sf.fits"
+    sfmoc.save(path, format="fits")
     return path
 
 
@@ -106,6 +123,46 @@ def test_moc_cone_checks(disc_moc: Path) -> None:
     assert coverage.check(sky(150, 2), radius_arcsec=600).status is CoverageStatus.INSIDE
     assert coverage.check(sky(151, 2), radius_arcsec=600).status is CoverageStatus.PARTIAL
     assert coverage.check(sky(153, 2), radius_arcsec=600).status is CoverageStatus.OUTSIDE
+
+
+@pytest.mark.parametrize("radius", [0, 600])
+def test_sfmoc_is_flattened_over_frequency(disc_sfmoc: Path, radius: float) -> None:
+    coverage = MOCCoverage("test discs", path=disc_sfmoc)
+    assert coverage.check(sky(150, 2), radius_arcsec=radius).status is CoverageStatus.INSIDE
+    assert coverage.check(sky(200, 2), radius_arcsec=radius).status is CoverageStatus.INSIDE
+    assert coverage.check(sky(175, 2), radius_arcsec=radius).status is CoverageStatus.OUTSIDE
+
+
+def test_cone_order_is_capped_for_very_fine_mocs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "fine.fits"
+    MOC.from_str("0/0-11 29/").save(path, format="fits")  # all sky at order 29, like Gaia DR3
+    coverage = MOCCoverage("all sky", path=path)
+    assert coverage.load().max_order == 29
+    depths: list[int] = []
+    from_cone = MOC.from_cone
+
+    def spy(*args: Any, max_depth: int, **kwargs: Any) -> MOC:
+        depths.append(max_depth)
+        return from_cone(*args, max_depth=min(max_depth, 18), **kwargs)
+
+    monkeypatch.setattr(MOC, "from_cone", spy)
+    assert coverage.check(sky(150, 2), radius_arcsec=3600).status is CoverageStatus.INSIDE
+    assert depths == [18]
+
+
+@pytest.mark.parametrize("content", [b"", b"<html>502 Bad Gateway</html>"])
+def test_unreadable_moc_is_unknown(content: bytes, tmp_path: Path) -> None:
+    path = tmp_path / "corrupt.fits"
+    path.write_bytes(content)
+    coverage = MOCCoverage("Euclid Q1", path=path)
+    check = coverage.check(sky(150, 2))
+    assert check.status is CoverageStatus.UNKNOWN
+    assert "Could not load the coverage map for Euclid Q1" in check.message
+    with pytest.raises(ArchiveUnavailableError, match=r"Could not read .*corrupt\.fits") as excinfo:
+        coverage.load()
+    assert excinfo.value.__cause__ is not None
 
 
 def test_moc_sky_fraction_only_after_load(disc_moc: Path) -> None:

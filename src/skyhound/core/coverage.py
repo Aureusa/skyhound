@@ -215,6 +215,25 @@ def _astropy_download(url: str) -> Path:
     return Path(download_file(url, cache=False, timeout=60, show_progress=False))
 
 
+_MAX_CONE_ORDER = 18
+"""Finest HEALPix order (0.8 arcsec cells) for cones compared with a MOC. Some MOCServer
+maps are order 29 (Gaia DR3), where a 1 degree cone would take many seconds to build."""
+
+
+def _read_spatial_moc(path: Path) -> Any:
+    """Read a FITS MOC as a spatial ``mocpy.MOC``, flattening a space-frequency one.
+
+    The CDS MOCServer serves SF-MOCs for many datasets. Spatial MOCs may have no MOCDIM.
+    """
+    from astropy.io import fits
+    from mocpy import MOC, SFMOC, FrequencyMOC
+
+    if str(fits.getheader(path, 1).get("MOCDIM", "")).strip() != "FREQUENCY.SPACE":
+        return MOC.from_fits(path)
+    all_frequencies = FrequencyMOC.from_str("0/0-1")
+    return MOC.from_sfmoc_frequency_fold(all_frequencies, SFMOC.from_fits(path))
+
+
 class MOCCoverage(Coverage):
     """Footprint given by an IVOA MOC (FITS), loaded lazily and cached on disk.
 
@@ -281,9 +300,14 @@ class MOCCoverage(Coverage):
     def load(self) -> Any:
         """The ``mocpy.MOC`` (downloaded and cached on first use)."""
         if self._moc is None:
-            from mocpy import MOC
-
-            self._moc = MOC.from_fits(self._local_file())
+            path = self._local_file()
+            try:
+                self._moc = _read_spatial_moc(path)
+            except Exception as exc:
+                raise ArchiveUnavailableError(
+                    f"Could not read the coverage map from {self.source} "
+                    f"(local file {path}; {type(exc).__name__}: {exc})."
+                ) from exc
         return self._moc
 
     @property
@@ -310,13 +334,13 @@ class MOCCoverage(Coverage):
         if radius_arcsec == 0:
             inside = moc.contains_lonlat(Longitude([ra] * u.deg), Latitude([dec] * u.deg))[0]
             return CoverageStatus.INSIDE if bool(inside) else CoverageStatus.OUTSIDE
-        # The cone MOC over-covers the cone slightly (whole cells at the MOC's order),
+        # The cone MOC over-covers the cone slightly (whole cells at its order),
         # so INSIDE is conservative and PARTIAL can fire within ~1 cell of the edge.
         cone = MOC.from_cone(
             Longitude(ra * u.deg),
             Latitude(dec * u.deg),
             radius=radius_arcsec * u.arcsec,
-            max_depth=moc.max_order,
+            max_depth=min(moc.max_order, _MAX_CONE_ORDER),
         )
         # Compare areas rather than testing cone.difference(moc).empty(): with mocpy 0.21
         # the difference came back empty for a cone wholly outside the Euclid Q1 MOC.

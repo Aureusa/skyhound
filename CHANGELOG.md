@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Fixed
+
+- Coverage checks work again for archives whose footprint comes from the CDS MOCServer
+  (`euclid-q1`, `legacysurvey`, `hips2fits`, `vizier`). It now serves space-frequency MOCs,
+  which failed with "Wrong MOC type. Expected: S-MOCs. Actual: SF-MOC"; they are flattened
+  over frequency. Needs `mocpy>=0.18` (was 0.17).
+- A coverage map that cannot be read gives coverage "unknown" instead of aborting the request.
+- Cone coverage checks stay fast with very fine maps (Gaia DR3's is order 29): the cone is
+  built at order 18 (0.8 arcsec) at most.
+
 ## 0.1.1 (2026-12-02)
 
 Documentation release: the README on PyPI now matches the released package.

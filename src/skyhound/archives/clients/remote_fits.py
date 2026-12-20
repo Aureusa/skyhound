@@ -9,6 +9,7 @@ without downloading the rest. Plain HTTP; knows nothing about archives or proven
 from __future__ import annotations
 
 import io
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -19,6 +20,12 @@ from astropy.io import fits
 BLOCK = 2880
 HEADER_CHUNK = BLOCK * 4
 BITPIX_DTYPE = {8: ">u1", 16: ">i2", 32: ">i4", 64: ">i8", -32: ">f4", -64: ">f8"}
+RETRY_STATUS = (429, 500, 502, 503, 504)
+TRANSIENT_ERRORS = (
+    requests.ConnectionError,
+    requests.Timeout,
+    requests.exceptions.ChunkedEncodingError,
+)
 
 
 class RangeNotSupportedError(RuntimeError):
@@ -54,17 +61,40 @@ class RemoteFITS:
     """Lazy reader for a FITS file at ``url`` (headers and sections, via Range)."""
 
     def __init__(
-        self, url: str, *, session: requests.Session | None = None, timeout: float = 120.0
+        self,
+        url: str,
+        *,
+        session: requests.Session | None = None,
+        timeout: float = 120.0,
+        attempts: int = 3,
+        retry_wait_s: float = 2.0,
     ) -> None:
         self.url = url
         self.session = session or requests.Session()
         self.timeout = timeout
+        self.attempts = max(1, attempts)
+        self.retry_wait_s = retry_wait_s
         self._hdus: list[HDUInfo] = []
         self.total_size: int | None = None
         self.bytes_read = 0
 
     def _get(self, start: int, stop: int) -> bytes:
-        """Bytes [start, stop) of the file."""
+        """Bytes [start, stop) of the file. Dropped connections, timeouts and HTTP 429/5xx
+        are retried (``attempts`` in all, waiting ``retry_wait_s`` x 1, 2, 4, ...)."""
+        for attempt in range(self.attempts):
+            try:
+                return self._get_once(start, stop)
+            except TRANSIENT_ERRORS:
+                if attempt == self.attempts - 1:
+                    raise
+            except requests.HTTPError as exc:
+                status = exc.response.status_code if exc.response is not None else None
+                if status not in RETRY_STATUS or attempt == self.attempts - 1:
+                    raise
+            time.sleep(self.retry_wait_s * 2**attempt)
+        raise AssertionError("unreachable")
+
+    def _get_once(self, start: int, stop: int) -> bytes:
         resp = self.session.get(
             self.url,
             headers={"Range": f"bytes={start}-{stop - 1}"},

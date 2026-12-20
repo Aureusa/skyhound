@@ -30,8 +30,11 @@ agree within ~10 % in FWHM).
   says so. Use `panstarrs` / `legacysurvey` (calibrated images) instead.
 - **Library PSFs (HST/JWST) are for a detector position, not a sky position** (default:
   the detector centre); they vary across the detector and with time. Say so.
-- **Euclid stamps are 12" apart**; the nearest one is used (the notes give the offset).
-  Max size 119 px (11.9").
+- **Euclid stamps are 12" apart**; the nearest one is used (the notes and header `STMPOFF`
+  give the offset, `TILEID` the tile). A stamp more than 30" away is refused: the tile's
+  PSF grid has a hole there (usually no data). Pick a nearby position. Max size 119 px
+  (11.9"). Euclid model PSFs stop before the window edge (VIS ~1.4", NISP a ~4.8" rotated
+  square; header `SUPPIN`/`SUPPOUT`). The wings beyond that are not in the model.
 
 ## 2. One or many
 
@@ -41,11 +44,26 @@ agree within ~10 % in FWHM).
   `job_status`. Output folder: one FITS per PSF, `manifest.csv` (kind, FWHM, status),
   `cube_<archive>_<band>.fits` (one plane per position + a POSITIONS table) and
   `mosaic.png`. Use it for PSF variation over a field, one PSF per simulated object, or a
-  set of bands for matched mocks.
+  set of bands for matched mocks. It runs 4 requests in parallel, all bands of a position
+  together, and keeps `manifest.csv` up to date while it runs (failed rows give the
+  reason). Re-running the same batch retries only the failed PSFs. Euclid gives about 6 PSFs
+  a minute with 4 workers (each one reads ~8 MB from a slow archive), so 480 PSFs take
+  about 1.3 h.
+- Sampling a survey footprint (e.g. a Sobol or random sample over Euclid Wide): get the
+  tile outlines with `run_query` on the survey's tile table (Euclid: `dr1.mosaic_product`,
+  `stc_s`, filtered on `purpose`/`processing_mode`), sample inside them yourself, then
+  pass the positions as `sources`. Expect some positions to be refused (grid holes,
+  damaged stamps), so draw a few more than you need and take them in order.
 
 ## 3. Check before using
 
-Report for every PSF: kind, source, pixel scale, FWHM, size. Sanity-check the FWHM against
+Report for every PSF: kind, source, pixel scale, FWHM, size, and any notes. Every PSF is
+checked when it is saved. **Model and library PSFs with masked, zero or NaN pixels in the
+core are refused** (`DataQualityError`): the archive's product is damaged there, so use a
+nearby position or `method="empirical"`. The notes also report masked pixels in the wings
+(with the flux missing), a centroid more than 0.25 px from the central pixel (header
+`CENTDX`/`CENTDY`; NISP PSFs are often ~1 px off; convolving shifts the image by that
+much), and a model that is zero before the window edge. Sanity-check the FWHM against
 the survey (Euclid VIS ~0.17-0.2", NISP ~0.45-0.55" on the 0.1" MER grid; HST optical
 ~0.07-0.1"; JWST F200W ~0.07"; ground-based ~0.8-1.5"). Show the PSF with
 `quicklook(stretch="log")`. For empirical PSFs also report `n_stars` (fewer than ~15 means

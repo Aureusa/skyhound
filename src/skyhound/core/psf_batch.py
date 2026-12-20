@@ -6,13 +6,22 @@ or one PSF per simulated object), or the PSFs of several surveys / bands at one 
 job also writes ``manifest.csv`` (one row per PSF: status, kind, FWHM, path) and, per
 (archive, band), a cube ``cube_<archive>_<band>.fits`` (one plane per position, same
 size and pixel scale) with a table of the positions. Re-running skips finished PSFs.
+
+PSFs are made in parallel (``workers``, default 4), position by position (all bands of a
+position before the next one), and the manifest is rewritten every few seconds, so a
+cancelled or crashed job still says what was done and what failed.
 """
 
 from __future__ import annotations
 
 import csv
+import shutil
+import tempfile
+import threading
 import time
+from collections import Counter
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -26,9 +35,12 @@ from skyhound.core.cache import cache_key
 from skyhound.core.coords import parse_target
 from skyhound.core.errors import AgenticAstronomerError, InvalidQueryError, short_message
 from skyhound.core.output import output_dir
+from skyhound.core.provenance import sidecar_path
 from skyhound.core.sources import read_sources, safe_filename
 
 MAX_PSFS = 2000
+MAX_WORKERS = 8
+MANIFEST_EVERY_S = 10.0
 MANIFEST_FIELDS = (
     "id",
     "ra_deg",
@@ -69,6 +81,7 @@ class PSFBatchSpec:
     ra_col: str | None = None
     dec_col: str | None = None
     id_col: str | None = None
+    workers: int = 4
 
     def __post_init__(self) -> None:
         if not self.surveys:
@@ -82,7 +95,8 @@ class PSFBatchSpec:
         if self.name:
             name = safe_filename(self.name)
         else:
-            key = cache_key("psf-batch", {k: v for k, v in asdict(self).items() if k != "out_dir"})
+            fields = {k: v for k, v in asdict(self).items() if k not in ("out_dir", "workers")}
+            key = cache_key("psf-batch", fields)
             name = f"psfs_{key[:8]}"
         return output_dir(self.out_dir) / "psfs" / name
 
@@ -114,6 +128,15 @@ def _positions(spec: PSFBatchSpec) -> list[tuple[str, float, float]]:
     return [(str(r["id"]), float(r["ra_deg"]), float(r["dec_deg"])) for r in src.table]
 
 
+def _write_manifest(path: Path, rows: list[dict[str, Any]]) -> None:
+    tmp = path.with_suffix(".csv.tmp")
+    with open(tmp, "w", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=MANIFEST_FIELDS, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+    tmp.replace(path)
+
+
 def run_psf_batch(spec: PSFBatchSpec, *, progress: Progress | None = None) -> PSFBatchSummary:
     from astropy.coordinates import SkyCoord
 
@@ -121,7 +144,8 @@ def run_psf_batch(spec: PSFBatchSpec, *, progress: Progress | None = None) -> PS
     folder = spec.folder()
     folder.mkdir(parents=True, exist_ok=True)
     positions = _positions(spec)
-    jobs = [(p, s) for s in spec.surveys for p in positions]
+    # Position-major: a partial result has every band of the positions it covers.
+    jobs = [(p, s) for p in positions for s in spec.surveys]
     if len(jobs) > MAX_PSFS:
         raise InvalidQueryError(f"{len(jobs)} PSFs requested; the limit per job is {MAX_PSFS}.")
     manifest = folder / "manifest.csv"
@@ -131,65 +155,102 @@ def run_psf_batch(spec: PSFBatchSpec, *, progress: Progress | None = None) -> PS
             for old in csv.DictReader(fh):
                 if old["status"] == "ok" and Path(old["path"]).exists():
                     done[(old["id"], f"{old['archive']}:{old['band']}")] = old
+    archives: dict[str, Any] = {}
     rows: list[dict[str, Any]] = []
-    for n, ((pid, ra, dec), survey) in enumerate(jobs, start=1):
+    todo: list[int] = []
+    for (pid, ra, dec), survey in jobs:
         archive_name, band = parse_survey(survey)
         key = (pid, f"{archive_name}:{band or ''}")
         if key in done:
             rows.append(done[key])
             continue
-        row: dict[str, Any] = {
-            "id": pid,
-            "ra_deg": ra,
-            "dec_deg": dec,
-            "archive": archive_name,
-            "band": band or "",
-            "method": spec.method,
-        }
-        sub = folder / safe_filename(f"{archive_name}_{band or 'default'}".replace(":", "-"))
-        try:
-            result = get_archive(archive_name).psf(
-                SkyCoord(ra, dec, unit="deg"),
-                band=band,
-                size_px=spec.size_px,
-                method=spec.method,
-                out_dir=sub,
-            )
-            target = sub / f"{safe_filename(pid)}.fits"
-            Path(result.path).replace(target)
-            if result.provenance_path:
-                Path(result.provenance_path).replace(
-                    target.with_name(target.name + ".provenance.json")
+        if archive_name not in archives:
+            archives[archive_name] = get_archive(archive_name)  # one instance per archive
+        todo.append(len(rows))
+        rows.append(
+            {
+                "id": pid,
+                "ra_deg": ra,
+                "dec_deg": dec,
+                "archive": archive_name,
+                "band": band or "",
+                "method": spec.method,
+                "status": "pending",
+            }
+        )
+
+    def one(i: int) -> None:
+        row = rows[i]
+        band = row["band"] or None
+        sub = folder / safe_filename(f"{row['archive']}_{band or 'default'}".replace(":", "-"))
+        sub.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=folder, prefix=".work-") as tmp:
+            try:
+                result = archives[row["archive"]].psf(
+                    SkyCoord(row["ra_deg"], row["dec_deg"], unit="deg"),
+                    band=band,
+                    size_px=spec.size_px,
+                    method=spec.method,
+                    out_dir=Path(tmp),
                 )
-            row.update(
-                status="ok",
-                kind=result.kind,
-                fwhm_arcsec=result.fwhm_arcsec,
-                pixel_scale_arcsec=result.pixel_scale_arcsec,
-                path=str(target),
-            )
-        except AgenticAstronomerError as exc:
-            row.update(status="failed", error=f"{type(exc).__name__}: {short_message(exc, 300)}")
-        except Exception as exc:  # keep going; report it
-            row.update(status="failed", error=f"{type(exc).__name__}: {short_message(exc, 300)}")
-        rows.append(row)
-        if progress:
-            progress({"done": n, "total": len(jobs)})
-    with open(manifest, "w", newline="") as fh:
-        writer = csv.DictWriter(fh, fieldnames=MANIFEST_FIELDS, extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(rows)
-    cubes = _write_cubes(folder, rows)
-    mosaic = _mosaic(folder, rows)
-    counts: dict[str, int] = {}
-    for r in rows:
-        counts[r["status"]] = counts.get(r["status"], 0) + 1
+                target = sub / f"{safe_filename(row['id'])}.fits"
+                shutil.move(str(result.path), target)
+                if result.provenance_path and Path(result.provenance_path).exists():
+                    shutil.move(str(result.provenance_path), sidecar_path(target))
+                row.update(
+                    status="ok",
+                    kind=result.kind,
+                    fwhm_arcsec=result.fwhm_arcsec,
+                    pixel_scale_arcsec=result.pixel_scale_arcsec,
+                    path=str(target),
+                    error="",
+                )
+            except AgenticAstronomerError as exc:
+                row.update(
+                    status="failed", error=f"{type(exc).__name__}: {short_message(exc, 300)}"
+                )
+            except Exception as exc:  # keep going; report it
+                row.update(
+                    status="failed", error=f"{type(exc).__name__}: {short_message(exc, 300)}"
+                )
+
+    workers = max(1, min(int(spec.workers), MAX_WORKERS))
+    lock = threading.Lock()
+    n_done = len(rows) - len(todo)
+    last_write = time.monotonic()
+    _write_manifest(manifest, rows)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for future in as_completed([pool.submit(one, i) for i in todo]):
+            future.result()
+            with lock:
+                n_done += 1
+                if time.monotonic() - last_write > MANIFEST_EVERY_S:
+                    _write_manifest(manifest, rows)
+                    last_write = time.monotonic()
+                if progress:
+                    running = Counter(r["status"] for r in rows)
+                    progress({"done": n_done, "total": len(rows), "counts": dict(running)})
+    _write_manifest(manifest, rows)
+    # Cubes and mosaic keep the order of the source list within each (archive, band).
+    order = sorted(rows, key=lambda r: spec.surveys.index(_survey_of(r, spec.surveys)))
+    cubes = _write_cubes(folder, order)
+    mosaic = _mosaic(folder, order)
+    counts = dict(Counter(r["status"] for r in rows))
     failures = [
         f"{r['id']} {r['archive']}:{r['band']}: {r.get('error', '')}"
         for r in rows
         if r["status"] != "ok"
     ]
     return PSFBatchSummary(folder, manifest, counts, cubes, time.time() - start, failures, mosaic)
+
+
+def _survey_of(row: dict[str, Any], surveys: list[str]) -> str:
+    """The survey spec a manifest row belongs to (as written in the spec)."""
+    for s in surveys:
+        archive, band = parse_survey(s)
+        if archive == row["archive"] and (band or "") == row["band"]:
+            return s
+    return surveys[0]
 
 
 def _write_cubes(folder: Path, rows: list[dict[str, Any]]) -> list[str]:

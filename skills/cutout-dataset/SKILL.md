@@ -6,7 +6,7 @@ description: Use when the user wants many cutouts at once - from a source list f
 # Building a set of cutouts
 
 For more than ~20 cutouts, never loop over `get_cutout`: build a source table, run one
-`start_batch_cutouts` job, wait with `job_status(job_id, wait_s=120)`, then check the
+`start_batch_cutouts` job, wait with `job_status(job_id, wait_s=90)`, then check the
 manifest. Write any analysis as a script and run it (the library is importable:
 `from skyhound...`); do not do numerical work by hand.
 
@@ -53,7 +53,7 @@ starting the batch.
 
 1. `start_batch_cutouts(sources=<table>, archive=..., band=..., size_arcsec=...,
    id_col=...)`; give a `name` so the folder is easy to find.
-2. `job_status(job_id, wait_s=120)` until `state` is `done` (repeat the call; never sleep).
+2. `job_status(job_id, wait_s=90)` until `state` is `done` (repeat the call; never sleep).
 3. Read the counts: `ok`, `exists` (resumed), `outside` (not in the footprint, no request
    made), `failed` (see `error` in `manifest.csv`). Re-running the same batch retries only
    the failed ones; do that once if there are failures.

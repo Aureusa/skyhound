@@ -141,6 +141,10 @@ async def test_preview_quicklook_citations(tmp_path: Path) -> None:
     text = json.loads(result[0].text)
     assert Path(text["pages"][0]).exists()
     assert "Open the PNG" in text["tell_the_user"]
+    for i in range(3, 103):
+        write_cutout_fits(folder / f"c{i}.fits", 10, 20, n=8)
+    many = json.loads((await call("quicklook", paths=[str(folder)]))[0].text)
+    assert many["n_images"] == 103 and len(many["pages"]) == 2 and "sampled" not in many
     shown = await call("quicklook", paths=[str(folder / "c0.fits")], show_to_agent=True)
     assert shown[0].type == "image" and shown[0].mime_type == "image/png"
 

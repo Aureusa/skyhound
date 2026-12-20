@@ -6,6 +6,31 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Fixed
+
+- Euclid PSFs: a grid stamp more than 30" from the position is refused instead of
+  returned. Holes in a tile's PSF grid (parts with no data) gave a PSF from up to 35'
+  away, with status `ok`.
+- PSFs with masked, zero or NaN pixels in the core (cut-off or holed stamps in a survey's
+  PSF product) are refused (`DataQualityError`) for survey models and libraries, and
+  flagged for empirical PSFs. Masked pixels in the wings are reported with the flux missing.
+- `start_psf_batch` / `psf-batch`: failures are no longer lost when a job is cancelled or
+  crashes. The manifest is written while the job runs, not only at the end.
+- Remote FITS reads (Euclid PSF grids) retry dropped connections, timeouts and HTTP
+  429/5xx (3 attempts, with backoff).
+- `quicklook` on a folder of more than 100 files no longer shows a silent random sample of
+  100. It pages through all of them (up to 1000, then samples and says so in `sampled`).
+- `job_status` waits at most 90 s (was 120 s, the point at which MCP clients give up on a
+  tool call).
+
+### Added
+
+- PSF batches run 4 requests in parallel (`workers`, CLI `--workers`, max 8), position by
+  position. For Euclid this roughly doubles throughput.
+- Every saved PSF records its centroid offset (`CENTDX`/`CENTDY`) and, if the model stops
+  before the window edge, its support (`SUPPIN`/`SUPPOUT`). Both are explained in the notes.
+  Euclid PSFs also carry `TILEID` and `STMPOFF` (stamp offset) in the header.
+
 ## 0.1.2 (2026-12-08)
 
 ### Fixed

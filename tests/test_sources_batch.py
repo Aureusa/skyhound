@@ -440,9 +440,25 @@ def test_render_png_and_mosaic(tmp_path: Path) -> None:
     assert len(result["pages"]) == 2  # 106 images, 100 per page
     assert result["n_images"] == 106
     assert result["unreadable"] == ["bad.fits: OSError"]
+    assert "sampled" not in result
     sampled = render_mosaic(files, tmp_path / "s.png", sample=9, tile_px=32)
-    assert sampled["n_images"] == 9
+    assert sampled["n_images"] == 9 and "9 of the 105" in sampled["sampled"]
     assert Image.open(sampled["pages"][0]).size == (3 * 32, 3 * (32 + 14))
+
+
+def test_render_mosaic_samples_only_above_the_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from skyhound.core import quicklook
+
+    files = []
+    for i in range(7):
+        path = tmp_path / f"c{i}.fits"
+        write_cutout_fits(path, 10, 20, n=16)
+        files.append(path)
+    monkeypatch.setattr(quicklook, "MAX_MOSAIC_IMAGES", 5)
+    result = quicklook.render_mosaic(files, tmp_path / "m.png", tile_px=32)
+    assert result["n_images"] == 5 and "5 of the 7" in result["sampled"]
 
 
 def test_load_image_from_tpf(tmp_path: Path) -> None:

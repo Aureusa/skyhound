@@ -3,12 +3,14 @@ empirical PSFs from a synthetic star field, and PSF batches."""
 
 from __future__ import annotations
 
+import csv
 import io
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
+import requests
 from astropy.coordinates import SkyCoord
 from astropy.io import fits
 from astropy.table import Table
@@ -16,8 +18,8 @@ from astropy.wcs import WCS
 
 from skyhound.archives.clients import stdpsf
 from skyhound.archives.clients.remote_fits import RangeNotSupportedError, RemoteFITS
-from skyhound.core.errors import ArchiveUnavailableError, InvalidQueryError
-from skyhound.core.psf import centre_crop, measure_fwhm, odd_size, save_psf
+from skyhound.core.errors import ArchiveUnavailableError, DataQualityError, InvalidQueryError
+from skyhound.core.psf import centre_crop, check_psf, measure_fwhm, odd_size, save_psf
 
 
 def gaussian(n: int, sigma: float, x0: float = 0.0, y0: float = 0.0) -> np.ndarray:
@@ -72,6 +74,65 @@ def test_save_psf_normalises_and_writes(tmp_path: Path) -> None:
     assert header["PSFKIND"] == "survey model" and header["PIXSCALE"] == 0.2
     assert result.provenance_path and result.provenance_path.exists()
     assert result.summary()["fwhm_arcsec"] == pytest.approx(2.3548 * 1.5 * 0.2, rel=0.03)
+
+
+def _save(tmp_path: Path, image: np.ndarray, kind: str = "survey model") -> Any:
+    return save_psf(
+        image,
+        archive="test",
+        citation="c",
+        pixel_scale_arcsec=0.1,
+        kind=kind,
+        source="unit test",
+        band="r",
+        coord=SkyCoord(10, 20, unit="deg"),
+        size_px=None,
+        query={"n": int(np.nansum(image) * 1e6)},
+        out_dir=tmp_path,
+    )
+
+
+def test_model_psf_with_a_hole_in_the_core_is_refused(tmp_path: Path) -> None:
+    img = gaussian(41, 2.0)
+    img[19:21, 22:24] = 0.0  # masked pixels 2-3 px from the peak
+    with pytest.raises(DataQualityError, match="damaged"):
+        _save(tmp_path, img)
+    half = gaussian(41, 2.0)
+    half[:19] = 0.0  # cut-off stamp: the lower half is missing
+    with pytest.raises(DataQualityError):
+        _save(tmp_path, half)
+    nan = gaussian(41, 2.0)
+    nan[20, 18] = np.nan
+    with pytest.raises(DataQualityError):
+        _save(tmp_path, nan)
+    # empirical PSFs are not refused, only flagged
+    result = _save(tmp_path, img, kind="empirical")
+    assert any("masked" in n for n in result.notes)
+
+
+def test_wing_holes_centroid_and_support_are_reported(tmp_path: Path) -> None:
+    img = gaussian(61, 2.0)
+    img[30, 50] = 0.0  # a hole 20 px out, enclosed by the model
+    checks = check_psf(img, 2.3548 * 2.0)
+    assert checks.core_bad_px == 0 and checks.wing_holes_px == 1
+    assert 0 < checks.wing_hole_flux < 1e-6
+    result = _save(tmp_path, img)
+    assert any("wings" in n for n in result.notes)
+
+    shifted = gaussian(41, 3.0, x0=0.45, y0=0.0)
+    result = _save(tmp_path, shifted)
+    header = fits.getheader(result.path)
+    assert header["CENTDX"] == pytest.approx(0.45, abs=0.02) and abs(header["CENTDY"]) < 0.02
+    assert any("centroid" in n for n in result.notes)
+    assert not any("centroid" in n for n in _save(tmp_path, gaussian(41, 3.0)).notes)
+
+    yy, xx = np.mgrid[-30:31, -30:31]
+    truncated = gaussian(61, 2.0) * (np.hypot(xx, yy) <= 14)  # model stops at r = 14 px
+    result = _save(tmp_path, truncated)
+    header = fits.getheader(result.path)
+    assert header["SUPPIN"] == pytest.approx(1.5, abs=0.1)
+    assert any("zero beyond" in n for n in result.notes)
+    assert "SUPPIN" not in fits.getheader(_save(tmp_path, gaussian(41, 3.0)).path)
 
 
 # Remote FITS via a fake HTTP session
@@ -144,6 +205,50 @@ def test_remote_fits_reads_headers_sections_and_tables() -> None:
     assert remote.total_size == len(blob)
 
 
+class FlakySession(RangeSession):
+    """Fails the first ``fail`` requests (dropped connection, or an HTTP status)."""
+
+    def __init__(self, blob: bytes, fail: int, status: int | None = None) -> None:
+        super().__init__(blob)
+        self.fail, self.status = fail, status
+
+    def get(self, url: str, headers: dict[str, str], **kw: Any) -> FakeResponse:
+        if self.fail > 0:
+            self.fail -= 1
+            self.calls += 1
+            if self.status is None:
+                raise requests.ConnectionError("Remote end closed connection without response")
+            resp = requests.Response()
+            resp.status_code = self.status
+            raise requests.HTTPError(f"{self.status}", response=resp)
+        return super().get(url, headers, **kw)
+
+
+def test_remote_fits_retries_transient_errors() -> None:
+    blob = grid_file()
+    session = FlakySession(blob, fail=2)
+    remote = RemoteFITS("http://x", session=session, retry_wait_s=0)  # type: ignore[arg-type]
+    assert remote.hdu(1).header["NAXIS1"] == 80
+    remote = RemoteFITS(
+        "http://x",
+        session=FlakySession(blob, fail=1, status=503),  # type: ignore[arg-type]
+        retry_wait_s=0,
+    )
+    assert remote.hdu(0) is not None
+    with pytest.raises(requests.ConnectionError):
+        RemoteFITS(
+            "http://x",
+            session=FlakySession(blob, fail=5),  # type: ignore[arg-type]
+            retry_wait_s=0,
+        ).hdu(0)
+    with pytest.raises(requests.HTTPError):  # 404 is not retried
+        RemoteFITS(
+            "http://x",
+            session=FlakySession(blob, fail=1, status=404),  # type: ignore[arg-type]
+            retry_wait_s=0,
+        ).hdu(0)
+
+
 def test_remote_fits_refuses_servers_without_ranges() -> None:
     remote = RemoteFITS("http://x", session=RangeSession(grid_file(), honour_range=False))  # type: ignore[arg-type]
     with pytest.raises(RangeNotSupportedError):
@@ -180,8 +285,37 @@ def test_euclid_psf_uses_nearest_grid_stamp(
     assert result.summary()["reported_fwhm_arcsec"] == pytest.approx(
         2.3548 * expected_sigma * 0.1, rel=1e-3
     )
+    header = fits.getheader(result.path)
+    assert header["TILEID"] == 1 and header["STMPOFF"] < 0.2
     with pytest.raises(InvalidQueryError):
         archive.psf(coord, band="VIS", size_px=151, out_dir=tmp_path)
+
+
+def test_euclid_psf_refuses_a_far_stamp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A hole in the PSF grid (stamps missing from the table) must not give a PSF from
+    elsewhere in the tile."""
+    from skyhound.archives import euclid
+    from skyhound.archives.euclid import EuclidDR1
+    from skyhound.core.coverage import AllSky
+
+    blob = grid_file()
+    archive = EuclidDR1(coverage=AllSky())
+    monkeypatch.setattr(
+        archive,
+        "_psf_grid",
+        lambda coord, filt: (
+            {"file_name": "mosaic.fits", "image_id": 1},
+            {"file_name": "grid.fits", "file_path": "/data"},
+        ),
+    )
+    reader = RemoteFITS("http://x/grid.fits", session=RangeSession(blob))  # type: ignore[arg-type]
+    table = reader.table(2)
+    keep = ~((table["x"] == 31.0) & (table["y"] == 51.0))  # drop the stamp at (30, 50)
+    monkeypatch.setattr(archive, "_psf_reader", lambda name: (reader, table[keep]))
+    monkeypatch.setattr(euclid, "MAX_STAMP_OFFSET_ARCSEC", 1.5)  # grid cells here are 2"
+    coord = WCS(fits.open(io.BytesIO(blob))[1].header).pixel_to_world(30.0, 50.0)
+    with pytest.raises(DataQualityError, match="hole"):
+        archive.psf(coord, band="VIS", size_px=15, out_dir=tmp_path)
 
 
 # HST / JWST library
@@ -378,8 +512,20 @@ def test_psf_batch_writes_cubes_and_resumes(
         name="t",
         out_dir=str(tmp_path),
     )
-    summary = psf_batch.run_psf_batch(spec)
+    seen: list[dict[str, Any]] = []
+    summary = psf_batch.run_psf_batch(spec, progress=seen.append)
     assert summary.counts == {"ok": 2, "failed": 2}
+    assert seen[-1]["done"] == 4 and seen[-1]["counts"] == {"ok": 2, "failed": 2}
+    with open(summary.manifest) as fh:
+        manifest = list(csv.DictReader(fh))
+    # position-major order; failures keep their reason
+    assert [(r["id"], r["band"]) for r in manifest] == [
+        ("a", "VIS"),
+        ("a", "bad"),
+        ("b", "VIS"),
+        ("b", "bad"),
+    ]
+    assert manifest[1]["error"] == "ArchiveUnavailableError: no data"
     assert len(summary.cubes) == 1
     with fits.open(summary.cubes[0]) as hdul:
         assert hdul[0].data.shape == (2, 15, 15)

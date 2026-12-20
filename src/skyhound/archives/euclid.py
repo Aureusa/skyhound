@@ -48,6 +48,7 @@ from skyhound.core.coverage import Coverage, MOCCoverage
 from skyhound.core.errors import (
     ArchiveUnavailableError,
     AuthenticationFailedError,
+    DataQualityError,
     InvalidQueryError,
     short_message,
 )
@@ -63,6 +64,9 @@ PSF_CELL_PX = 120
 """MER PSF grid: stamps are centred every 120 px; the largest PSF window inside a cell."""
 MAX_EUCLID_PSF_PX = 119
 DEFAULT_EUCLID_PSF_PX = 101
+MAX_STAMP_OFFSET_ARCSEC = 30.0
+"""Refuse a grid stamp farther than this (2.5 grid cells): on a complete grid the nearest
+stamp is at most 8.5" away; farther means the tile's PSF grid has a hole (no data) there."""
 PSF_FILTERS = {
     # band -> filter_name in mosaic_product: Euclid bands plus the external MER bands
     "VIS": "VIS",
@@ -283,7 +287,8 @@ class EuclidArchive(TapArchive):
         self._credentials: Credentials | None = None
         self._coverage = coverage or self._default_coverage()
         self._psf_files: dict[str, tuple[RemoteFITS, Any]] = {}
-        self._psf_lock = threading.Lock()
+        self._psf_lock = threading.Lock()  # guards the two dicts, not the downloads
+        self._psf_file_locks: dict[str, threading.Lock] = {}
 
     # Release-specific bits
 
@@ -535,8 +540,13 @@ class EuclidArchive(TapArchive):
         return tile, row
 
     def _psf_reader(self, file_name: str) -> tuple[RemoteFITS, Any]:
-        """Remote reader and stamp table for a PSF grid file (cached per archive object)."""
+        """Remote reader and stamp table for a PSF grid file (cached per archive object).
+        One lock per file, so parallel batch workers read different tiles at once."""
         with self._psf_lock:
+            if file_name in self._psf_files:
+                return self._psf_files[file_name]
+            file_lock = self._psf_file_locks.setdefault(file_name, threading.Lock())
+        with file_lock:
             if file_name not in self._psf_files:
                 url = (
                     f"{DATA_URL}?file_name={file_name}"
@@ -551,7 +561,8 @@ class EuclidArchive(TapArchive):
                         f"Could not read the Euclid PSF grid {file_name} "
                         f"({type(exc).__name__}: {short_message(exc)}). Try again later."
                     ) from exc
-                self._psf_files[file_name] = (reader, stamps)
+                with self._psf_lock:
+                    self._psf_files[file_name] = (reader, stamps)
             return self._psf_files[file_name]
 
     def psf(
@@ -596,6 +607,11 @@ class EuclidArchive(TapArchive):
             cy = int(np.rint(float(stamps["y_center"][i]) - 1))
             half = stamp_px // 2
             where = f'catalogue-source stamp {offset_arcsec:.1f}" from the position'
+            if offset_arcsec > MAX_STAMP_OFFSET_ARCSEC:
+                notes.append(
+                    f'The nearest catalogue PSF stamp is {offset_arcsec:.0f}" away: it may '
+                    "not represent the PSF here."
+                )
             stamp_xy = [float(stamps["x_center"][i]), float(stamps["y_center"][i])]
         else:
             wcs = WCS(reader.hdu(1).header)
@@ -611,6 +627,14 @@ class EuclidArchive(TapArchive):
                 f'{PSF_CELL_PX * MER_PIXEL_ARCSEC:g}" apart)'
             )
             stamp_xy = [float(stamps["x"][i]), float(stamps["y"][i])]
+            if offset_arcsec > MAX_STAMP_OFFSET_ARCSEC:
+                raise DataQualityError(
+                    f"The nearest stamp of the {filter_name} PSF grid of {tile['file_name']} "
+                    f'is {offset_arcsec:.0f}" from the position (stamps are '
+                    f'{PSF_CELL_PX * MER_PIXEL_ARCSEC:g}" apart): the grid has a hole here, '
+                    "usually because the tile has no data at this position. Use a nearby "
+                    "position, or check the image with get_cutout."
+                )
         try:
             image = reader.image_section(1, cy - half, cy + half + 1, cx - half, cx + half + 1)
         except Exception as exc:
@@ -661,6 +685,10 @@ class EuclidArchive(TapArchive):
                 "stamp_offset_arcsec": round(offset_arcsec, 2),
             },
             reported_fwhm_arcsec=float(stamps["FWHM"][i]),
+            header_cards={
+                "TILEID": (int(tile["image_id"]), "MER tile index"),
+                "STMPOFF": (round(offset_arcsec, 2), "arcsec, stamp centre - position"),
+            },
             out_dir=out_dir,
         )
 

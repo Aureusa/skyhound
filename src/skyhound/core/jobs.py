@@ -211,13 +211,14 @@ def job_status(job_id: str, *, out_dir: str | Path | None = None) -> dict[str, A
     return status
 
 
-MAX_WAIT_S = 120.0
+MAX_WAIT_S = 90.0
+"""Below the ~120 s after which MCP clients give up on (or background) a tool call."""
 
 
 def wait_for_job(
     job_id: str, wait_s: float, *, out_dir: str | Path | None = None, poll_s: float = 2.0
 ) -> dict[str, Any]:
-    """Wait up to ``wait_s`` (at most 120 s) for the job to finish, then return its status.
+    """Wait up to ``wait_s`` (at most 90 s) for the job to finish, then return its status.
 
     Lets an agent wait with one call instead of sleeping or polling in a loop.
     """

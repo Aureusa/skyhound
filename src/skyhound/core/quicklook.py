@@ -25,6 +25,8 @@ MAX_RENDER_PX = 2048
 """Images larger than this (per side) are block-averaged before rendering."""
 STRETCHES = ("asinh", "linear", "log", "sqrt")
 MAX_TILES = 100
+MAX_MOSAIC_IMAGES = 1000
+"""Above this many images a mosaic shows a random sample (10 pages of MAX_TILES)."""
 LABEL_HEIGHT = 14
 
 
@@ -150,6 +152,9 @@ def render_mosaic(
     )
     if not items:
         raise InvalidQueryError("No images given.")
+    n_given = len(items)
+    if sample is None and len(items) > MAX_MOSAIC_IMAGES:
+        sample = MAX_MOSAIC_IMAGES
     if sample is not None and sample < len(items):
         items = random.Random(seed).sample(items, sample)
     tile_px = max(32, min(int(tile_px), 512))
@@ -183,6 +188,10 @@ def render_mosaic(
         "stretch": method,
         "tile_px": tile_px,
     }
+    if len(items) < n_given:
+        result["sampled"] = (
+            f"random sample of {len(items)} of the {n_given} images (sample={sample}, seed={seed})"
+        )
     if problems:
         result["unreadable"] = problems[:10]
     return result

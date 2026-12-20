@@ -12,7 +12,7 @@ description: Use when the user asks what data exist for one object or position a
    user, SIMBAD/NED, or your knowledge), at least 30". Archive limits: Euclid 600", HST
    60", HiPS surveys 5 degrees; larger requests are clamped per archive.
 3. **Fetch the images as one job:** `start_target_cutouts(target, size_arcsec=...,
-   max_images=10)`, then `job_status(job_id, wait_s=120)` until done.
+   max_images=10)`, then `job_status(job_id, wait_s=90)` until done.
    - Default: Euclid, HST, then Pan-STARRS, DSS2, 2MASS, WISE, GALEX.
    - `discover=True` for breadth across wavelengths (X-ray to radio), picked from the
      hundreds of HiPS surveys covering the position.

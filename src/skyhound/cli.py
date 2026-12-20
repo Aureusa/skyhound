@@ -105,6 +105,7 @@ def build_parser() -> argparse.ArgumentParser:
     where.add_argument("--target", help="one object name or position")
     psfb.add_argument("--method", default="auto", choices=["auto", "model", "empirical"])
     psfb.add_argument("--size-px", type=int)
+    psfb.add_argument("--workers", type=int, default=4, help="parallel PSF requests (max 8)")
     psfb.add_argument("--name")
     psfb.add_argument("--out-dir")
     psfb.add_argument("--background", choices=["local", "slurm"])
@@ -265,6 +266,7 @@ def cmd_psf_batch(args: argparse.Namespace, store: CredentialStore) -> int:
         size_px=args.size_px,
         name=args.name,
         out_dir=args.out_dir,
+        workers=args.workers,
     )
     if args.background:
         _print(start_job("psf-batch", asdict(spec), launcher=args.background))

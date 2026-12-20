@@ -314,19 +314,18 @@ def create_server() -> MCPServer:
         show_to_agent: bool = False,
     ) -> Any:
         """Write PNG previews for the user to open: one FITS file gives one PNG, several files
-        (or a folder of cutouts) give a labelled mosaic (100 per page). Returns the PNG paths.
-        stretch: asinh, linear, log or sqrt. sample: random subset for large folders.
+        (or a folder of cutouts) give a labelled mosaic (100 per page, in file-name order; over
+        1000 images, a random sample). Returns the PNG paths. stretch: asinh, linear, log or
+        sqrt. sample: random subset of that many (the result says when it sampled).
         show_to_agent: also return the first image to you (~1-2k tokens). Set it to True
         whenever you must judge images yourself (inspecting, flagging bad cutouts)."""
-        from skyhound.core.quicklook import MAX_TILES, render_mosaic, render_png
+        from skyhound.core.quicklook import render_mosaic, render_png
 
         files = _fits_files(paths)
         if len(files) == 1:
             result: dict[str, Any] = {"pages": [str(render_png(files[0], out, method=stretch))]}
         else:
             target = out or str(files[0].parent / "mosaic.png")
-            if sample is None and len(files) > MAX_TILES:
-                sample = MAX_TILES
             result = render_mosaic(files, target, method=stretch, sample=sample)
         result["tell_the_user"] = "Open the PNG file(s) listed in pages to inspect the images."
         if show_to_agent:
@@ -454,7 +453,9 @@ def create_server() -> MCPServer:
         surveys: ['<archive>:<band>', ...], e.g. ['euclid-dr1:VIS', 'euclid-dr1:NIR_H',
         'mast:JWST:F200W', 'hips2fits:PanSTARRS-r']. Positions: sources (a source-list file
         or URL, like start_batch_cutouts) or one target. Writes one FITS per PSF, a
-        manifest.csv, a cube per survey/band and a mosaic PNG. Check job_status later."""
+        manifest.csv (updated as it runs; failed rows say why), a cube per survey/band and a
+        mosaic PNG. Re-running the same batch retries only the failed PSFs. Check job_status
+        later."""
         from skyhound.core.jobs import start_job
         from skyhound.core.output import output_dir
         from skyhound.core.psf_batch import PSFBatchSpec
@@ -475,8 +476,8 @@ def create_server() -> MCPServer:
     @_tool_errors
     def job_status(job_id: str | None = None, wait_s: float = 0.0) -> dict[str, Any]:
         """Status and progress of a background job; without job_id, the recent jobs.
-        wait_s (seconds, at most 120): wait for the job to finish before answering. To wait
-        for a job, call this with wait_s=120 (repeat if still running); do not sleep or
+        wait_s (seconds, at most 90): wait for the job to finish before answering. To wait
+        for a job, call this with wait_s=90 (repeat if still running); do not sleep or
         poll in a loop. When done, the result has the output folder, manifest and counts."""
         from skyhound.core.jobs import list_jobs, wait_for_job
 

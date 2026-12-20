@@ -54,6 +54,10 @@ class InvalidQueryError(AgenticAstronomerError, ValueError):
     """The query is malformed or refers to unknown tables/columns."""
 
 
+class DataQualityError(AgenticAstronomerError):
+    """The archive returned data, but it is unusable here (e.g. a PSF model with a hole)."""
+
+
 def short_message(exc: BaseException, limit: int = 200) -> str:
     """First line of an exception message, shortened (service errors run to many lines)."""
     lines = str(exc).strip().splitlines()
